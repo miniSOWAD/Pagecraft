@@ -1,50 +1,36 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import router
+from app.api.routes import maintenance_router, router
 from app.core.config import settings
-from app.services.store import cleanup_expired_jobs
+from app.services.store import validate_storage_configuration
 
-logger = logging.getLogger("pagecraft.cleanup")
-
-
-async def _cleanup_loop() -> None:
-    while True:
-        await asyncio.sleep(15 * 60)
-        try:
-            removed = await asyncio.to_thread(cleanup_expired_jobs)
-            if removed:
-                logger.info("Removed %s expired Pagecraft workspace(s).", removed)
-        except Exception:
-            logger.exception("Temporary workspace cleanup failed.")
+logger = logging.getLogger("pagecraft")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    removed = cleanup_expired_jobs()
-    if removed:
-        logger.info("Removed %s expired Pagecraft workspace(s) at startup.", removed)
-    cleanup_task = asyncio.create_task(_cleanup_loop())
-    try:
-        yield
-    finally:
-        cleanup_task.cancel()
-        try:
-            await cleanup_task
-        except asyncio.CancelledError:
-            pass
+    validate_storage_configuration()
+    logger.info(
+        "Pagecraft starting: storage=%s ttl_minutes=%s",
+        settings.storage_backend,
+        settings.job_ttl_minutes,
+    )
+    yield
 
 
 app = FastAPI(
     title=settings.app_name,
-    version="1.0.0",
-    description="Create, arrange, and export PDFs from images, TXT, DOCX, PPTX, and existing PDF files.",
+    version="1.1.0",
+    description=(
+        "Create, arrange, and export PDFs from images, TXT, DOCX, PPTX, and existing PDFs. "
+        "Workspaces are temporary and are deleted after export."
+    ),
     docs_url="/docs",
     redoc_url=None,
     lifespan=lifespan,
@@ -54,16 +40,24 @@ app.add_middleware(
     allow_origins=settings.frontend_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "X-Cleanup-Token"],
 )
 app.include_router(router, prefix="/api/v1")
+app.include_router(maintenance_router, prefix="/api/v1")
 
 
 @app.get("/", include_in_schema=False)
 def root():
-    return {"service": "Pagecraft API", "status": "ok", "health": "/health", "api": "/api/v1", "docs": "/docs"}
+    return {
+        "service": "Pagecraft API",
+        "status": "ok",
+        "health": "/health",
+        "api": "/api/v1",
+        "docs": "/docs",
+        "storage": settings.storage_backend,
+    }
 
 
 @app.get("/health", tags=["health"])
 def health():
-    return {"status": "ok", "service": "pagecraft-api"}
+    return {"status": "ok", "service": "pagecraft-api", "storage": settings.storage_backend}
