@@ -15,7 +15,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response
 
 from app.core.config import settings
-from app.schemas.documents import CreatePageIn, DeletePagesIn, RenameDocumentIn, ReorderPagesIn
+from app.schemas.documents import CreatePageIn, DeletePageRangeIn, DeletePagesIn, RenameDocumentIn, ReorderPagesIn
 from app.services.conversion import (
     _save_pdf_page,
     convert_file_to_pages,
@@ -170,6 +170,37 @@ async def _save_and_convert_uploads(
             raise
 
 
+@router.post("/merge")
+async def merge_pdfs(files: Annotated[list[UploadFile], File(...)]) -> dict:
+    """Create one workspace by joining two or more uploaded PDF files in order."""
+    if len(files) < 2:
+        raise HTTPException(status_code=400, detail="Choose at least two PDF files to merge.")
+
+    filenames = [safe_filename(upload.filename) for upload in files]
+    non_pdf = [name for name in filenames if Path(name).suffix.lower() != ".pdf"]
+    if non_pdf:
+        raise HTTPException(status_code=422, detail=f"Only PDF files can be merged. Unsupported file: {non_pdf[0]}")
+
+    title = Path(filenames[0]).stem
+    if len(filenames) > 1:
+        title = f"{title} + {len(filenames) - 1} more"
+
+    document = create_document(title)
+    try:
+        try:
+            await run_in_threadpool(cleanup_expired_jobs)
+        except Exception:
+            pass
+        pages = await _save_and_convert_uploads(files, document["id"])
+        document["pages"] = pages
+        document["updated_at"] = _now()
+        write_document(document)
+        return {"document": public_document(document), "message": "Your PDFs have been merged in the selected order."}
+    except Exception:
+        delete_workspace(document["id"])
+        raise
+
+
 @router.post("/preview")
 async def create_preview(files: Annotated[list[UploadFile], File(...)]) -> dict:
     if not files:
@@ -200,6 +231,41 @@ async def create_preview(files: Annotated[list[UploadFile], File(...)]) -> dict:
 @router.get("/{document_id}")
 def get_document(document_id: str) -> dict:
     return {"document": public_document(read_document(document_id))}
+
+
+@router.get("/{document_id}/preview")
+def preview_document_pdf(document_id: str) -> Response:
+    """Return the current assembled PDF without deleting the temporary workspace."""
+    document = read_document(document_id)
+    merged = fitz.open()
+    try:
+        for page in document["pages"]:
+            page_bytes = get_asset_bytes(document_id, page["pdf_file"])
+            source = fitz.open(stream=page_bytes, filetype="pdf")
+            try:
+                merged.insert_pdf(source)
+            finally:
+                source.close()
+        merged.set_metadata({
+            "title": document["title"],
+            "author": "Pagecraft",
+            "creator": "Pagecraft PDF Studio",
+        })
+        pdf_bytes = merged.tobytes(garbage=4, deflate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="The PDF preview could not be generated. Please try again.") from exc
+    finally:
+        merged.close()
+
+    safe_title = re.sub(r"[^A-Za-z0-9_-]+", "-", document["title"]).strip("-") or "pagecraft-document"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'inline; filename="{safe_title[:80]}-preview.pdf"',
+        },
+    )
 
 
 @router.patch("/{document_id}")
@@ -282,10 +348,7 @@ def add_page(document_id: str, payload: CreatePageIn) -> dict:
     return {"document": public_document(document), "inserted_count": 1}
 
 
-@router.delete("/{document_id}/pages")
-def delete_pages(document_id: str, payload: DeletePagesIn) -> dict:
-    document = read_document(document_id)
-    selected = set(payload.page_ids)
+def _delete_page_ids(document_id: str, document: dict, selected: set[str]) -> dict:
     existing = {page["id"] for page in document["pages"]}
     if not selected or not selected.issubset(existing):
         raise HTTPException(status_code=422, detail="One or more selected pages are no longer in this document.")
@@ -303,6 +366,26 @@ def delete_pages(document_id: str, payload: DeletePagesIn) -> dict:
     document["updated_at"] = _now()
     write_document(document)
     return {"document": public_document(document), "deleted_count": len(selected)}
+
+
+@router.delete("/{document_id}/pages/range")
+def delete_page_range(document_id: str, payload: DeletePageRangeIn) -> dict:
+    document = read_document(document_id)
+    if payload.from_page > payload.to_page:
+        raise HTTPException(status_code=422, detail="The first page number must be less than or equal to the last page number.")
+    if payload.to_page > len(document["pages"]):
+        raise HTTPException(status_code=422, detail=f"This document has only {len(document['pages'])} pages.")
+    selected = {
+        page["id"]
+        for page in document["pages"][payload.from_page - 1 : payload.to_page]
+    }
+    return _delete_page_ids(document_id, document, selected)
+
+
+@router.delete("/{document_id}/pages")
+def delete_pages(document_id: str, payload: DeletePagesIn) -> dict:
+    document = read_document(document_id)
+    return _delete_page_ids(document_id, document, set(payload.page_ids))
 
 
 @router.get("/{document_id}/pages/{page_id}/preview")
