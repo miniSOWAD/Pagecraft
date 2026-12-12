@@ -13,6 +13,9 @@ import {
   CloudUpload,
   Copy,
   Download,
+  Eye,
+  Files,
+  Scissors,
   File,
   FileImage,
   FileText,
@@ -109,6 +112,14 @@ export default function PDFWorkspace() {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [textModalOpen, setTextModalOpen] = useState(false);
   const [moveModalOpen, setMoveModalOpen] = useState(false);
+  const [deleteRangeModalOpen, setDeleteRangeModalOpen] = useState(false);
+  const [fullPreviewOpen, setFullPreviewOpen] = useState(false);
+  const [insertLocationModalOpen, setInsertLocationModalOpen] = useState(false);
+  const [insertFileMode, setInsertFileMode] = useState<"all" | "pdf">("all");
+  const [insertPosition, setInsertPosition] = useState("0");
+  const [deleteFromPage, setDeleteFromPage] = useState("1");
+  const [deleteToPage, setDeleteToPage] = useState("1");
+  const [deleteRangeError, setDeleteRangeError] = useState("");
   const [movePosition, setMovePosition] = useState("0");
   const [textTitle, setTextTitle] = useState("A new page");
   const [textContent, setTextContent] = useState("");
@@ -117,7 +128,9 @@ export default function PDFWorkspace() {
   const [previewZoom, setPreviewZoom] = useState(100);
   const [uploadingFiles, setUploadingFiles] = useState<File[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mergeInputRef = useRef<HTMLInputElement>(null);
   const insertInputRef = useRef<HTMLInputElement>(null);
+  const mergeInsertInputRef = useRef<HTMLInputElement>(null);
   const dragIdsRef = useRef<string[]>([]);
 
   const activePage = useMemo(
@@ -197,6 +210,79 @@ export default function PDFWorkspace() {
     }
   }
 
+  async function startMerge(files: File[]) {
+    if (files.length < 2) {
+      setError("Choose at least two PDF files to merge.");
+      return;
+    }
+    const nonPdf = files.find((file) => extensionOf(file) !== "pdf");
+    if (nonPdf) {
+      setError(`${nonPdf.name} is not a PDF. The merge tool accepts PDF files only.`);
+      return;
+    }
+    const validationError = validateFiles(files);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+    setError("");
+    setNotice("");
+    setUploadingFiles(files);
+    setStatusIndex(0);
+    setPhase("converting");
+    const form = new FormData();
+    files.forEach((file) => form.append("files", file));
+    try {
+      const result = await apiRequest<CreateResponse>("/documents/merge", { method: "POST", body: form });
+      setDocument(result.document);
+      window.sessionStorage.setItem("pagecraft.activeDocument", result.document.id);
+      setActivePageId(result.document.pages[0]?.id || null);
+      setSelectedIds(new Set());
+      setNotice("Your PDFs have been merged in the selected order. You can now trim, preview, and add more pages.");
+      setPhase("editor");
+    } catch (requestError) {
+      setPhase("home");
+      setError(await readError(requestError));
+    } finally {
+      setUploadingFiles([]);
+    }
+  }
+
+  function openInsertLocationModal(mode: "all" | "pdf" = "all") {
+    if (!document) return;
+    setInsertFileMode(mode);
+    setInsertPosition(activePage ? String(activePage.index) : String(document.pages.length));
+    setAddMenuOpen(false);
+    setInsertLocationModalOpen(true);
+  }
+
+  function chooseInsertFiles() {
+    setInsertLocationModalOpen(false);
+    if (insertFileMode === "pdf") mergeInsertInputRef.current?.click();
+    else insertInputRef.current?.click();
+  }
+
+  function onMergeInputChange(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files || []);
+    event.target.value = "";
+    void startMerge(files);
+  }
+
+  function onMergeInsertInputChange(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files || []);
+    event.target.value = "";
+    if (files.length < 2) {
+      setError("Choose at least two PDF files to merge into this document.");
+      return;
+    }
+    const nonPdf = files.find((file) => extensionOf(file) !== "pdf");
+    if (nonPdf) {
+      setError(`${nonPdf.name} is not a PDF. Choose PDF files only.`);
+      return;
+    }
+    void insertFiles(files);
+  }
+
   async function insertFiles(files: File[]) {
     if (!document) return;
     const validationError = validateFiles(files);
@@ -204,8 +290,7 @@ export default function PDFWorkspace() {
       setError(validationError);
       return;
     }
-    const currentIndex = document.pages.findIndex((page) => page.id === activePageId);
-    const position = currentIndex >= 0 ? currentIndex + 1 : document.pages.length;
+    const position = Math.max(0, Math.min(document.pages.length, Number(insertPosition) || 0));
     const form = new FormData();
     files.forEach((file) => form.append("files", file));
     form.append("position", String(position));
@@ -218,7 +303,7 @@ export default function PDFWorkspace() {
       updateDocument(result.document);
       const newIds = result.document.pages.slice(position, position + (result.inserted_count || files.length)).map((page) => page.id);
       setActivePageId(newIds[0] || result.document.pages[position]?.id || null);
-      setNotice(`${result.inserted_count || files.length} ${result.inserted_count === 1 ? "page" : "pages"} added after page ${currentIndex + 1 || 0}.`);
+      setNotice(`${result.inserted_count || files.length} ${result.inserted_count === 1 ? "page" : "pages"} inserted at the selected position.`);
     } catch (requestError) {
       setError(await readError(requestError));
     } finally {
@@ -355,9 +440,54 @@ export default function PDFWorkspace() {
       });
       updateDocument(result.document);
       setSelectedIds(new Set());
-      setNotice(`${result.deleted_count || 0} pages removed.`);
+      setNotice(`${result.deleted_count || 0} pages removed. Review the updated PDF preview.`);
+      setFullPreviewOpen(true);
     } catch (requestError) {
       setError(await readError(requestError));
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
+  async function deletePageRange() {
+    if (!document) return;
+    const fromPage = Number(deleteFromPage);
+    const toPage = Number(deleteToPage);
+    if (!Number.isInteger(fromPage) || !Number.isInteger(toPage) || fromPage < 1 || toPage < 1) {
+      setDeleteRangeError("Enter valid page numbers for both the first and last page.");
+      return;
+    }
+    if (fromPage > toPage) {
+      setDeleteRangeError("The first page number must be less than or equal to the last page number.");
+      return;
+    }
+    if (toPage > document.page_count) {
+      setDeleteRangeError(`This document currently has ${document.page_count} pages.`);
+      return;
+    }
+    if (toPage - fromPage + 1 >= document.page_count) {
+      setDeleteRangeError("Keep at least one page in your PDF. Choose a smaller range.");
+      return;
+    }
+    if (!window.confirm(`Delete pages ${fromPage} to ${toPage}? This cannot be undone.`)) return;
+
+    setIsBusy(true);
+    setBusyLabel(`Removing pages ${fromPage}–${toPage}…`);
+    setError("");
+    setDeleteRangeError("");
+    setNotice("");
+    try {
+      const result = await apiRequest<CreateResponse & { deleted_count?: number }>(`/documents/${document.id}/pages/range`, {
+        method: "DELETE",
+        body: JSON.stringify({ from_page: fromPage, to_page: toPage }),
+      });
+      updateDocument(result.document);
+      setSelectedIds(new Set());
+      setDeleteRangeModalOpen(false);
+      setNotice(`${result.deleted_count || toPage - fromPage + 1} pages removed. Review the updated PDF below.`);
+      setFullPreviewOpen(true);
+    } catch (requestError) {
+      setDeleteRangeError(await readError(requestError));
     } finally {
       setIsBusy(false);
     }
@@ -431,6 +561,9 @@ export default function PDFWorkspace() {
     setAddMenuOpen(false);
     setTextModalOpen(false);
     setMoveModalOpen(false);
+    setDeleteRangeModalOpen(false);
+    setFullPreviewOpen(false);
+    setInsertLocationModalOpen(false);
     setPreviewZoom(100);
   }
 
@@ -482,6 +615,7 @@ export default function PDFWorkspace() {
           </div>
           <div className="editor-header-actions">
             <button type="button" className="new-file-button" onClick={resetWorkspace}><Plus size={16} /><span>New PDF</span></button>
+            <button type="button" className="new-file-button full-preview-trigger" onClick={() => setFullPreviewOpen(true)} disabled={isBusy}><Eye size={15} /><span>Preview PDF</span></button>
             <button type="button" className="export-button" onClick={() => void exportPdf()} disabled={isBusy}><Download size={16} /> <span>Export PDF</span></button>
           </div>
         </header>
@@ -496,13 +630,15 @@ export default function PDFWorkspace() {
             <div className="add-menu-wrap">
               <button type="button" className="toolbar-add-button" onClick={() => setAddMenuOpen((open) => !open)} aria-expanded={addMenuOpen}><Plus size={16} /> Add pages <ChevronDown size={14} /></button>
               {addMenuOpen && <div className="add-menu">
-                <button type="button" onClick={() => { setAddMenuOpen(false); insertInputRef.current?.click(); }}><Upload size={16} /><span><strong>Upload files</strong><small>Insert one or more files</small></span></button>
+                <button type="button" onClick={() => openInsertLocationModal("all")}><Upload size={16} /><span><strong>Upload files</strong><small>Insert after any page</small></span></button>
+                <button type="button" onClick={() => openInsertLocationModal("pdf")}><Files size={16} /><span><strong>Merge PDFs</strong><small>Combine PDFs at any position</small></span></button>
                 <button type="button" onClick={() => { setAddMenuOpen(false); setTextModalOpen(true); }}><FileText size={16} /><span><strong>Text page</strong><small>Add a page with your text</small></span></button>
                 <button type="button" onClick={() => { setAddMenuOpen(false); void addManualPage("blank"); }}><Plus size={16} /><span><strong>Blank page</strong><small>Add an empty canvas</small></span></button>
               </div>}
             </div>
             <button type="button" className="toolbar-icon-button" onClick={() => void moveSelected(-1)} disabled={selectedIds.size === 0} title="Move selected pages earlier"><ArrowUp size={16} /><span className="toolbar-label">Move up</span></button>
             <button type="button" className="toolbar-icon-button" onClick={() => void moveSelected(1)} disabled={selectedIds.size === 0} title="Move selected pages later"><ArrowDown size={16} /><span className="toolbar-label">Move down</span></button>
+            <button type="button" className="toolbar-icon-button" onClick={() => { const pageNumber = activePage?.index || 1; setDeleteFromPage(String(pageNumber)); setDeleteToPage(String(pageNumber)); setDeleteRangeError(""); setDeleteRangeModalOpen(true); }} title="Delete a page range"><Scissors size={16} /><span className="toolbar-label">Trim range</span></button>
             <button type="button" className="toolbar-icon-button danger-icon" onClick={() => void deleteSelected()} disabled={selectedIds.size === 0} title="Delete selected pages"><Trash2 size={16} /><span className="toolbar-label">Delete</span></button>
           </div>
         </div>
@@ -546,13 +682,21 @@ export default function PDFWorkspace() {
               <div className="detail-list"><div><span>Original file</span><strong title={activePage.source_name}>{activePage.source_name}</strong></div><div><span>File type</span><strong>{activePage.source_type.toUpperCase()}</strong></div><div><span>Page size</span><strong>{Math.round(activePage.width)} × {Math.round(activePage.height)} pt</strong></div></div>
             </div> : <p className="muted-empty">Choose a page to see its details.</p>}
             <div className="inspector-actions"><span className="panel-kicker">QUICK ACTIONS</span><button type="button" onClick={openMoveModal} disabled={selectedIds.size === 0 || selectedIds.size === document.pages.length}><Move size={15} /> Move selection to…</button><button type="button" onClick={() => void moveSelected(-1)} disabled={selectedIds.size === 0}><ArrowUp size={15} /> Move selection earlier</button><button type="button" onClick={() => void moveSelected(1)} disabled={selectedIds.size === 0}><ArrowDown size={15} /> Move selection later</button><button type="button" onClick={() => { setAddMenuOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); }}><Plus size={15} /> Insert a new page</button></div>
-            <div className="editor-tip"><span><Sparkles size={15} /></span><div><strong>A little page magic</strong><p>Select several page cards, then drag any one of them to move the whole group together.</p></div></div>
+            <div className="editor-tip"><span><Sparkles size={15} /></span><div><strong>A little page magic</strong><p>Merge PDFs, trim a page range, then insert pages anywhere in the updated document.</p></div></div>
             <div className="privacy-note"><LockKeyhole size={14} /><span>Files are deleted after download. Unfinished workspaces expire after 2 hours.</span></div>
           </aside>
         </section>
 
         <input ref={insertInputRef} type="file" accept={ACCEPTED} multiple hidden onChange={(event) => onInputChange(event, true)} />
+        <input ref={mergeInsertInputRef} type="file" accept=".pdf,application/pdf" multiple hidden onChange={onMergeInsertInputChange} />
         <input ref={fileInputRef} type="file" accept={ACCEPTED} multiple hidden onChange={(event) => onInputChange(event)} />
+      <input ref={mergeInputRef} type="file" accept=".pdf,application/pdf" multiple hidden onChange={onMergeInputChange} />
+
+        {insertLocationModalOpen && document && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setInsertLocationModalOpen(false); }}><section className="text-page-modal" role="dialog" aria-modal="true" aria-labelledby="insert-location-title"><div className="modal-top"><span className="modal-icon">{insertFileMode === "pdf" ? <Files size={18} /> : <Upload size={18} />}</span><button type="button" onClick={() => setInsertLocationModalOpen(false)} aria-label="Close"><X size={19} /></button></div><span className="panel-kicker">INSERT PAGES</span><h2 id="insert-location-title">Choose where pages belong.</h2><p>{insertFileMode === "pdf" ? "Select two or more PDFs. Their pages will be combined in the order you choose and inserted together." : "Choose a position, then select one or more files to add to your PDF."}</p><label>Insert position<select value={insertPosition} onChange={(event) => setInsertPosition(event.target.value)}><option value="0">At the beginning (before page 1)</option>{document.pages.map((page) => <option key={page.id} value={page.index}>After page {page.index} · {page.label}</option>)}</select></label><div className="modal-footer"><span>{document.page_count} current pages</span><button type="button" className="export-button" onClick={chooseInsertFiles}><Upload size={15} /> Choose {insertFileMode === "pdf" ? "PDFs" : "files"}</button></div></section></div>}
+
+        {deleteRangeModalOpen && document && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDeleteRangeModalOpen(false); }}><section className="text-page-modal" role="dialog" aria-modal="true" aria-labelledby="delete-range-title"><div className="modal-top"><span className="modal-icon"><Scissors size={18} /></span><button type="button" onClick={() => setDeleteRangeModalOpen(false)} aria-label="Close"><X size={19} /></button></div><span className="panel-kicker">TRIM YOUR PDF</span><h2 id="delete-range-title">Remove a page range.</h2><p>Enter the first page (n) and last page (m). Both page numbers are included in the deletion.</p><div className="range-inputs"><label>From page (n)<input type="number" min="1" max={document.page_count} value={deleteFromPage} onChange={(event) => setDeleteFromPage(event.target.value)} /></label><label>To page (m)<input type="number" min="1" max={document.page_count} value={deleteToPage} onChange={(event) => setDeleteToPage(event.target.value)} /></label></div><div className="range-note">Current document: {document.page_count} pages. At least one page must remain.</div>{deleteRangeError && <div className="range-error" role="alert">{deleteRangeError}</div>}<div className="modal-footer"><span>Deleted pages cannot be restored</span><button type="button" className="export-button" onClick={() => void deletePageRange()} disabled={isBusy}><Scissors size={15} /> Delete range</button></div></section></div>}
+
+        {fullPreviewOpen && document && <div className="modal-backdrop preview-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setFullPreviewOpen(false); }}><section className="full-preview-modal" role="dialog" aria-modal="true" aria-labelledby="full-preview-title"><header className="full-preview-header"><div><span className="panel-kicker">CURRENT DOCUMENT</span><h2 id="full-preview-title">{document.title}</h2><span>{document.page_count} pages · Updated PDF preview</span></div><div className="full-preview-actions"><button type="button" className="new-file-button" onClick={() => { setFullPreviewOpen(false); openInsertLocationModal("all"); }}><Plus size={15} /><span>Insert pages</span></button><button type="button" className="export-button" onClick={() => setFullPreviewOpen(false)}><X size={15} /><span>Close preview</span></button></div></header><iframe key={`${document.id}-${document.updated_at}`} className="full-pdf-frame" title="Full PDF preview" src={apiAssetUrl(`${API_ROOT}/documents/${document.id}/preview?updated=${encodeURIComponent(document.updated_at)}`)} /></section></div>}
 
         {textModalOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setTextModalOpen(false); }}><section className="text-page-modal" role="dialog" aria-modal="true" aria-labelledby="text-page-title"><div className="modal-top"><span className="modal-icon"><FileText size={18} /></span><button type="button" onClick={() => setTextModalOpen(false)} aria-label="Close"><X size={19} /></button></div><span className="panel-kicker">INSERT CONTENT</span><h2 id="text-page-title">Give this page a purpose.</h2><p>Add a simple text page right after the page you have selected.</p><label>Page heading<input value={textTitle} onChange={(event) => setTextTitle(event.target.value)} maxLength={120} placeholder="e.g. Notes and references" /></label><label>Your content<textarea value={textContent} onChange={(event) => setTextContent(event.target.value)} rows={7} maxLength={12000} placeholder="Write anything you want to add to the PDF…" /></label><div className="modal-footer"><span>{textContent.length.toLocaleString()} / 12,000</span><button type="button" className="export-button" onClick={() => void addManualPage("text")} disabled={isBusy || (!textTitle.trim() && !textContent.trim())}><Plus size={16} /> Add page</button></div></section></div>}
         {moveModalOpen && document && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setMoveModalOpen(false); }}><section className="text-page-modal move-page-modal" role="dialog" aria-modal="true" aria-labelledby="move-pages-title"><div className="modal-top"><span className="modal-icon"><Move size={18} /></span><button type="button" onClick={() => setMoveModalOpen(false)} aria-label="Close"><X size={19} /></button></div><span className="panel-kicker">REORDER PAGES</span><h2 id="move-pages-title">Move this group together.</h2><p>{selectedIds.size} selected {selectedIds.size === 1 ? "page" : "pages"} will keep their current order. Choose where the group should land.</p><label>Place selected pages<select value={movePosition} onChange={(event) => setMovePosition(event.target.value)}><option value="0">At the beginning</option>{document.pages.filter((page) => !selectedIds.has(page.id)).map((page, index) => <option key={page.id} value={index + 1}>After page {page.index} · {page.label}</option>)}</select></label><div className="modal-footer"><span>{selectedIds.size} pages selected</span><button type="button" className="export-button" onClick={() => void moveSelectedToPosition()} disabled={isBusy}><Move size={15} /> Move pages</button></div></section></div>}
@@ -596,7 +740,7 @@ export default function PDFWorkspace() {
         <div className={`upload-card ${isDraggingOver ? "upload-card-active" : ""}`} onDragEnter={(event) => { event.preventDefault(); setIsDraggingOver(true); }} onDragOver={(event) => event.preventDefault()} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setIsDraggingOver(false); }} onDrop={onDropUpload}>
           <div className="upload-icon-wrap"><CloudUpload size={25} strokeWidth={1.8} /></div>
           <div className="upload-heading"><h2>Start with your files.</h2><p>Drop them here, or browse from your device.</p></div>
-          <button type="button" className="upload-primary-button" onClick={() => fileInputRef.current?.click()}><Plus size={17} /> Choose files <ArrowRight size={15} /></button>
+          <div className="upload-button-row"><button type="button" className="upload-primary-button" onClick={() => fileInputRef.current?.click()}><Plus size={17} /> Create PDF <ArrowRight size={15} /></button><button type="button" className="upload-merge-button" onClick={() => mergeInputRef.current?.click()}><Files size={16} /> Merge PDFs</button></div>
           <div className="upload-formats"><span>WE WORK WITH</span><i className="format-pill format-pdf">PDF</i><i className="format-pill format-doc">DOCX</i><i className="format-pill format-ppt">PPTX</i><i className="format-pill format-txt">TXT</i><i className="format-pill format-image">JPG · PNG · WEBP</i></div>
           <div className="upload-limit">Up to 10 files · 15 MB per file · 40 MB total</div>
         </div>
@@ -609,10 +753,11 @@ export default function PDFWorkspace() {
         <div className="workflow-steps"><article className="workflow-step"><span className="step-number">01</span><div className="step-icon step-blue"><Upload size={19} /></div><h3>Bring it all together</h3><p>Upload documents, slides, pictures and text files—even in one mixed batch.</p><div className="step-visual upload-mini"><span><FileText size={16} /> report.docx</span><span><Images size={16} /> slides.pptx</span><span><FileImage size={16} /> photos.jpg</span></div></article><article className="workflow-step"><span className="step-number">02</span><div className="step-icon step-lilac"><Move size={19} /></div><h3>Make it yours</h3><p>See every page, move one or many at once, and insert more content wherever it belongs.</p><div className="step-visual page-mini"><i /><i className="mini-active" /><i /><i /><span><ArrowRight size={13} /></span></div></article><article className="workflow-step"><span className="step-number">03</span><div className="step-icon step-mint"><Download size={19} /></div><h3>Take it with you</h3><p>Export your arranged pages into a single, ready-to-share PDF file.</p><div className="step-visual export-mini"><span className="mini-pdf-icon">PDF</span><strong>your-document.pdf</strong><CheckCircle2 size={18} /></div></article></div>
       </section>
 
-      <section className="feature-strip" id="features"><div className="feature-strip-copy"><span className="section-kicker">MADE FOR THE WAY YOU WORK</span><h2>Small details.<br /><em>Big difference.</em></h2></div><div className="feature-item"><span><Move size={17} /></span><div><strong>Move pages in groups</strong><p>Select several pages and drag them together into a new place.</p></div></div><div className="feature-item"><span><Plus size={17} /></span><div><strong>Insert as you go</strong><p>Add one file, a whole batch, a blank page or your own text.</p></div></div><div className="feature-item"><span><ShieldCheck size={17} /></span><div><strong>Privacy by default</strong><p>No account required. Temporary workspaces clear themselves.</p></div></div></section>
+      <section className="feature-strip" id="features"><div className="feature-strip-copy"><span className="section-kicker">MADE FOR THE WAY YOU WORK</span><h2>Small details.<br /><em>Big difference.</em></h2></div><div className="feature-item"><span><Move size={17} /></span><div><strong>Move pages in groups</strong><p>Select several pages and drag them together into a new place.</p></div></div><div className="feature-item"><span><Plus size={17} /></span><div><strong>Merge and insert</strong><p>Combine PDFs, then place new files, blank pages or text anywhere.</p></div></div><div className="feature-item"><span><ShieldCheck size={17} /></span><div><strong>Privacy by default</strong><p>No account required. Temporary workspaces clear themselves.</p></div></div></section>
 
       <footer className="site-footer" id="privacy"><a href="#top" className="footer-brand"><span className="brand-mark"><span className="brand-fold" />P</span><strong>pagecraft</strong></a><span>Thoughtfully put together, page by page.</span><span className="footer-privacy"><LockKeyhole size={13} /> Files are deleted after download; unfinished workspaces expire after 2 hours</span><span className="footer-copyright">© {new Date().getFullYear()} Pagecraft</span></footer>
       <input ref={fileInputRef} type="file" accept={ACCEPTED} multiple hidden onChange={(event) => onInputChange(event)} />
+      <input ref={mergeInputRef} type="file" accept=".pdf,application/pdf" multiple hidden onChange={onMergeInputChange} />
     </main>
   );
 }
