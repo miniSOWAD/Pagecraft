@@ -18,3 +18,8 @@ class CreatePageIn(BaseModel):
 
 class RenameDocumentIn(BaseModel):
     title: str = Field(min_length=1, max_length=120)
+
+
+class DeletePageRangeIn(BaseModel):
+    from_page: int = Field(ge=1, le=180)
+    to_page: int = Field(ge=1, le=180)
