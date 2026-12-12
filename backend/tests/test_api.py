@@ -109,6 +109,10 @@ def test_document_create_reorder_insert_delete_and_export(tmp_path, monkeypatch)
     assert pdf.page_count == document["page_count"] + 1
     pdf.close()
 
+    # The successful export response must erase the temporary workspace.
+    expired = client.get(f"/api/v1/documents/{doc_id}")
+    assert expired.status_code == 404
+
 
 def test_validation_and_last_page_protection(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path / "jobs")
@@ -160,3 +164,80 @@ def test_failed_batch_insert_rolls_back_new_page_assets(tmp_path, monkeypatch):
     restored = client.get(f"/api/v1/documents/{document['id']}")
     assert restored.status_code == 200
     assert restored.json()["document"]["page_count"] == 1
+
+
+class _FakeS3Body:
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def read(self) -> bytes:
+        return self._data
+
+
+class _FakeS3Paginator:
+    def __init__(self, client):
+        self.client = client
+
+    def paginate(self, Bucket: str, Prefix: str):
+        from datetime import datetime, timezone
+        contents = [
+            {"Key": key, "LastModified": datetime.now(timezone.utc)}
+            for key in self.client.objects
+            if key.startswith(Prefix)
+        ]
+        yield {"Contents": contents}
+
+
+class _FakeS3:
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+
+    def put_object(self, Bucket: str, Key: str, Body, **kwargs):
+        self.objects[Key] = Body.read() if hasattr(Body, "read") else bytes(Body)
+
+    def get_object(self, Bucket: str, Key: str):
+        if Key not in self.objects:
+            from botocore.exceptions import ClientError
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": _FakeS3Body(self.objects[Key])}
+
+    def delete_object(self, Bucket: str, Key: str):
+        self.objects.pop(Key, None)
+
+    def delete_objects(self, Bucket: str, Delete: dict, **kwargs):
+        for item in Delete["Objects"]:
+            self.objects.pop(item["Key"], None)
+
+    def get_paginator(self, operation: str):
+        assert operation == "list_objects_v2"
+        return _FakeS3Paginator(self)
+
+
+def test_object_storage_backend_and_export_cleanup(monkeypatch):
+    from app.services import store
+
+    fake = _FakeS3()
+    monkeypatch.setattr(settings, "storage_backend", "s3")
+    monkeypatch.setattr(settings, "s3_endpoint_url", "https://storage.example")
+    monkeypatch.setattr(settings, "s3_access_key_id", "fake-access")
+    monkeypatch.setattr(settings, "s3_secret_access_key", "fake-secret")
+    monkeypatch.setattr(settings, "s3_region", "ap-southeast-1")
+    monkeypatch.setattr(settings, "s3_bucket", "pagecraft-test")
+    monkeypatch.setattr(store, "_s3_client", lambda: fake)
+
+    client = TestClient(app)
+    created = client.post("/api/v1/documents/preview", files=[
+        ("files", ("sample.png", make_image(), "image/png")),
+    ])
+    assert created.status_code == 200, created.text
+    document = created.json()["document"]
+    assert any(key.startswith(f"pagecraft/workspaces/{document['id']}/") for key in fake.objects)
+
+    preview = client.get(document["pages"][0]["preview_url"])
+    assert preview.status_code == 200
+    assert preview.headers["content-type"].startswith("image/jpeg")
+
+    exported = client.get(f"/api/v1/documents/{document['id']}/export")
+    assert exported.status_code == 200
+    assert exported.content.startswith(b"%PDF")
+    assert not any(key.startswith(f"pagecraft/workspaces/{document['id']}/") for key in fake.objects)
