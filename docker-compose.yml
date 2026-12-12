@@ -4,10 +4,11 @@ services:
       context: ./backend
     container_name: pagecraft-api
     environment:
-      APP_ENV: production
+      APP_ENV: development
       CORS_ORIGINS: http://localhost:3000
       DATA_DIR: /app/data/jobs
-      JOB_TTL_HOURS: 8
+      STORAGE_BACKEND: local
+      JOB_TTL_MINUTES: 120
     volumes:
       - pagecraft-data:/app/data
     ports:
