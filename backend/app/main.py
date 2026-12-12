@@ -26,9 +26,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.app_name,
-    version="1.1.0",
+    version="1.2.0",
     description=(
-        "Create, arrange, and export PDFs from images, TXT, DOCX, PPTX, and existing PDFs. "
+        "Create, merge, trim, arrange, preview, and export PDFs from images, TXT, DOCX, PPTX, and existing PDFs. "
         "Workspaces are temporary and are deleted after export."
     ),
     docs_url="/docs",
