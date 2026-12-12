@@ -114,6 +114,94 @@ def test_document_create_reorder_insert_delete_and_export(tmp_path, monkeypatch)
     assert expired.status_code == 404
 
 
+
+def test_merge_pdfs_range_trim_and_non_destructive_preview(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "jobs")
+    settings.data_dir.mkdir(parents=True)
+    client = TestClient(app)
+
+    merged = client.post("/api/v1/documents/merge", files=[
+        ("files", ("first.pdf", make_pdf(), "application/pdf")),
+        ("files", ("second.pdf", make_pdf(), "application/pdf")),
+    ])
+    assert merged.status_code == 200, merged.text
+    document = merged.json()["document"]
+    assert document["page_count"] == 4
+    assert [page["source_name"] for page in document["pages"]] == [
+        "first.pdf", "first.pdf", "second.pdf", "second.pdf",
+    ]
+    document_id = document["id"]
+
+    # A full-PDF preview renders the combined document without deleting the workspace.
+    preview = client.get(f"/api/v1/documents/{document_id}/preview")
+    assert preview.status_code == 200
+    assert preview.headers["content-type"] == "application/pdf"
+    preview_pdf = fitz.open(stream=preview.content, filetype="pdf")
+    assert preview_pdf.page_count == 4
+    preview_pdf.close()
+    assert client.get(f"/api/v1/documents/{document_id}").status_code == 200
+
+    # Invalid ranges are rejected without changing the workspace.
+    reversed_range = client.request("DELETE", f"/api/v1/documents/{document_id}/pages/range", json={
+        "from_page": 3,
+        "to_page": 2,
+    })
+    assert reversed_range.status_code == 422
+    entire_document = client.request("DELETE", f"/api/v1/documents/{document_id}/pages/range", json={
+        "from_page": 1,
+        "to_page": 4,
+    })
+    assert entire_document.status_code == 422
+
+    # Remove pages n=2 through m=3, inclusive.
+    trimmed = client.request("DELETE", f"/api/v1/documents/{document_id}/pages/range", json={
+        "from_page": 2,
+        "to_page": 3,
+    })
+    assert trimmed.status_code == 200, trimmed.text
+    trimmed_document = trimmed.json()["document"]
+    assert trimmed.json()["deleted_count"] == 2
+    assert trimmed_document["page_count"] == 2
+    assert [page["index"] for page in trimmed_document["pages"]] == [1, 2]
+
+    # The updated complete preview reflects the deleted pages and keeps the workspace alive.
+    updated_preview = client.get(f"/api/v1/documents/{document_id}/preview")
+    assert updated_preview.status_code == 200
+    updated_pdf = fitz.open(stream=updated_preview.content, filetype="pdf")
+    assert updated_pdf.page_count == 2
+    updated_pdf.close()
+    assert client.get(f"/api/v1/documents/{document_id}").status_code == 200
+
+    # Pages can still be inserted after trimming and appear in the refreshed preview.
+    added = client.post(f"/api/v1/documents/{document_id}/pages", json={
+        "position": 1,
+        "page_type": "blank",
+        "title": "New middle page",
+        "content": "",
+    })
+    assert added.status_code == 200, added.text
+    final_preview = client.get(f"/api/v1/documents/{document_id}/preview")
+    final_pdf = fitz.open(stream=final_preview.content, filetype="pdf")
+    assert final_pdf.page_count == 3
+    final_pdf.close()
+
+
+def test_merge_requires_two_pdf_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "jobs")
+    settings.data_dir.mkdir(parents=True)
+    client = TestClient(app)
+
+    one_file = client.post("/api/v1/documents/merge", files=[
+        ("files", ("only.pdf", make_pdf(), "application/pdf")),
+    ])
+    assert one_file.status_code == 400
+
+    mixed_files = client.post("/api/v1/documents/merge", files=[
+        ("files", ("first.pdf", make_pdf(), "application/pdf")),
+        ("files", ("notes.txt", b"not a PDF", "text/plain")),
+    ])
+    assert mixed_files.status_code == 422
+
 def test_validation_and_last_page_protection(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path / "jobs")
     settings.data_dir.mkdir(parents=True)
