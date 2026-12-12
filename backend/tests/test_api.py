@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import io
+
+import fitz
+from fastapi.testclient import TestClient
+from PIL import Image
+from pptx import Presentation
+from pptx.util import Inches
+from docx import Document
+
+from app.core.config import settings
+from app.main import app
+
+
+def make_pdf() -> bytes:
+    document = fitz.open()
+    for text in ("First source page", "Second source page"):
+        page = document.new_page()
+        page.insert_text((72, 90), text, fontsize=20)
+    data = document.tobytes()
+    document.close()
+    return data
+
+
+def make_docx() -> bytes:
+    document = Document()
+    document.add_heading("Pagecraft DOCX sample", level=1)
+    document.add_paragraph("This is a sample document paragraph.")
+    stream = io.BytesIO()
+    document.save(stream)
+    return stream.getvalue()
+
+
+def make_pptx() -> bytes:
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+    box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(1))
+    box.text = "Pagecraft PPTX sample"
+    stream = io.BytesIO()
+    presentation.save(stream)
+    return stream.getvalue()
+
+
+def make_image() -> bytes:
+    image = Image.new("RGB", (500, 300), "#dce8ff")
+    stream = io.BytesIO()
+    image.save(stream, format="PNG")
+    return stream.getvalue()
+
+
+def test_document_create_reorder_insert_delete_and_export(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "jobs")
+    settings.data_dir.mkdir(parents=True)
+    client = TestClient(app)
+
+    response = client.post("/api/v1/documents/preview", files=[
+        ("files", ("slides.pptx", make_pptx(), "application/vnd.openxmlformats-officedocument.presentationml.presentation")),
+        ("files", ("picture.png", make_image(), "image/png")),
+        ("files", ("notes.txt", b"Line one\nLine two", "text/plain")),
+        ("files", ("report.docx", make_docx(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+        ("files", ("existing.pdf", make_pdf(), "application/pdf")),
+    ])
+    assert response.status_code == 200, response.text
+    document = response.json()["document"]
+    assert document["page_count"] >= 6
+    doc_id = document["id"]
+
+    first_page = document["pages"][0]
+    thumb = client.get(first_page["thumbnail_url"])
+    assert thumb.status_code == 200
+    assert thumb.headers["content-type"].startswith("image/jpeg")
+
+    # Add a text page in the middle of the document.
+    added = client.post(f"/api/v1/documents/{doc_id}/pages", json={
+        "position": 1,
+        "page_type": "text",
+        "title": "Inserted note",
+        "content": "A new page between the existing pages.",
+    })
+    assert added.status_code == 200, added.text
+    after_add = added.json()["document"]
+    assert after_add["page_count"] == document["page_count"] + 1
+    inserted_id = after_add["pages"][1]["id"]
+
+    blank_added = client.post(f"/api/v1/documents/{doc_id}/pages", json={
+        "position": 2,
+        "page_type": "blank",
+        "title": "Blank page",
+        "content": "",
+    })
+    assert blank_added.status_code == 200, blank_added.text
+    assert blank_added.json()["document"]["page_count"] == document["page_count"] + 2
+
+    # Reorder a group as one operation.
+    ordered_ids = [page["id"] for page in blank_added.json()["document"]["pages"]]
+    reordered_ids = ordered_ids[2:4] + ordered_ids[:2] + ordered_ids[4:]
+    reordered = client.put(f"/api/v1/documents/{doc_id}/pages/order", json={"page_ids": reordered_ids})
+    assert reordered.status_code == 200, reordered.text
+    assert [page["id"] for page in reordered.json()["document"]["pages"]] == reordered_ids
+
+    deleted = client.request("DELETE", f"/api/v1/documents/{doc_id}/pages", json={"page_ids": [inserted_id]})
+    assert deleted.status_code == 200, deleted.text
+
+    exported = client.get(f"/api/v1/documents/{doc_id}/export")
+    assert exported.status_code == 200
+    assert exported.headers["content-type"] == "application/pdf"
+    pdf = fitz.open(stream=exported.content, filetype="pdf")
+    assert pdf.page_count == document["page_count"] + 1
+    pdf.close()
+
+
+def test_validation_and_last_page_protection(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "jobs")
+    settings.data_dir.mkdir(parents=True)
+    client = TestClient(app)
+    bad = client.post("/api/v1/documents/preview", files=[("files", ("nope.exe", b"no", "application/octet-stream"))])
+    assert bad.status_code == 422
+
+    created = client.post("/api/v1/documents/preview", files=[("files", ("one.png", make_image(), "image/png"))])
+    doc = created.json()["document"]
+    blocked = client.request("DELETE", f"/api/v1/documents/{doc['id']}/pages", json={"page_ids": [doc["pages"][0]["id"]]})
+    assert blocked.status_code == 422
+
+
+def test_docx_and_pptx_fallbacks_without_libreoffice(tmp_path, monkeypatch):
+    from app.services import conversion
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "jobs")
+    settings.data_dir.mkdir(parents=True)
+    monkeypatch.setattr(conversion, "_find_libreoffice", lambda: None)
+    client = TestClient(app)
+    response = client.post("/api/v1/documents/preview", files=[
+        ("files", ("native.docx", make_docx(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+        ("files", ("native.pptx", make_pptx(), "application/vnd.openxmlformats-officedocument.presentationml.presentation")),
+    ])
+    assert response.status_code == 200, response.text
+    assert response.json()["document"]["page_count"] >= 2
+
+
+def test_failed_batch_insert_rolls_back_new_page_assets(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "jobs")
+    settings.data_dir.mkdir(parents=True)
+    client = TestClient(app)
+    created = client.post("/api/v1/documents/preview", files=[
+        ("files", ("starter.png", make_image(), "image/png")),
+    ])
+    assert created.status_code == 200, created.text
+    document = created.json()["document"]
+    page_dir = settings.data_dir / document["id"] / "pages"
+    original_assets = set(page_dir.iterdir())
+
+    failed = client.post(f"/api/v1/documents/{document['id']}/pages/insert", files=[
+        ("files", ("good.png", make_image(), "image/png")),
+        ("files", ("bad.exe", b"not an allowed file", "application/octet-stream")),
+    ], data={"position": "1"})
+    assert failed.status_code == 422
+    assert set(page_dir.iterdir()) == original_assets
+
+    restored = client.get(f"/api/v1/documents/{document['id']}")
+    assert restored.status_code == 200
+    assert restored.json()["document"]["page_count"] == 1

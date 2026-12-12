@@ -1,0 +1,33 @@
+services:
+  api:
+    build:
+      context: ./backend
+    container_name: pagecraft-api
+    environment:
+      APP_ENV: production
+      CORS_ORIGINS: http://localhost:3000
+      DATA_DIR: /app/data/jobs
+      JOB_TTL_HOURS: 8
+    volumes:
+      - pagecraft-data:/app/data
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        API_INTERNAL_URL: http://api:8000
+    container_name: pagecraft-web
+    environment:
+      NODE_ENV: production
+      API_INTERNAL_URL: http://api:8000
+    depends_on:
+      - api
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+volumes:
+  pagecraft-data:
