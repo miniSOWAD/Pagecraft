@@ -34,7 +34,7 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { ChangeEvent, DragEvent, useEffect, useMemo, useRef, useState } from "react";
-import { apiRequest, API_ROOT } from "@/lib/api";
+import { apiRequest, apiAssetUrl, API_ROOT } from "@/lib/api";
 
 type Page = {
   id: string;
@@ -63,8 +63,8 @@ type CreateResponse = { document: DocumentState; message?: string };
 type Phase = "home" | "converting" | "editor";
 
 const ACCEPTED = ".pdf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.txt,.docx,.pptx";
-const MAX_FILE_SIZE = 30 * 1024 * 1024;
-const MAX_FILES = 20;
+const MAX_FILE_SIZE = 15 * 1024 * 1024;
+const MAX_FILES = 10;
 const CONVERTING_STEPS = ["Reading your files", "Building page previews", "Putting your workspace together"];
 
 function formatBytes(bytes: number) {
@@ -162,7 +162,9 @@ export default function PDFWorkspace() {
     if (!files.length) return "Choose at least one file.";
     if (files.length > MAX_FILES) return `You can add up to ${MAX_FILES} files at a time.`;
     const oversized = files.find((file) => file.size > MAX_FILE_SIZE);
-    if (oversized) return `${oversized.name} is larger than 30 MB.`;
+    if (oversized) return `${oversized.name} is larger than 15 MB.`;
+    const totalBytes = files.reduce((total, file) => total + file.size, 0);
+    if (totalBytes > 40 * 1024 * 1024) return "The selected files exceed the 40 MB total upload limit.";
     return "";
   }
 
@@ -401,7 +403,14 @@ export default function PDFWorkspace() {
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      setNotice("Your PDF is ready and the download has started.");
+      // The API removes the temporary workspace after the PDF response finishes.
+      // Clear the browser's resume pointer immediately so a refresh starts clean.
+      window.sessionStorage.removeItem("pagecraft.activeDocument");
+      setDocument(null);
+      setSelectedIds(new Set());
+      setActivePageId(null);
+      setPhase("home");
+      setNotice("Your PDF download has started. The temporary workspace has been deleted.");
     } catch (requestError) {
       setError(await readError(requestError));
     } finally {
@@ -511,7 +520,7 @@ export default function PDFWorkspace() {
                     <input type="checkbox" checked={selectedIds.has(page.id)} onChange={(event) => toggleSelected(page.id, event.target.checked)} aria-label={`Select page ${page.index}`} />
                     <span />
                   </label>
-                  <div className="page-thumb-wrap"><span className="page-number">{page.index}</span><img src={page.thumbnail_url} alt={`Preview of page ${page.index}`} loading="lazy" /></div>
+                  <div className="page-thumb-wrap"><span className="page-number">{page.index}</span><img src={apiAssetUrl(page.thumbnail_url)} alt={`Preview of page ${page.index}`} loading="lazy" /></div>
                   <div className="page-card-meta"><strong>{page.label || `Page ${page.index}`}</strong><small>{page.source_name}</small></div>
                   <span className="page-drag-handle"><GripVertical size={15} /></span>
                 </div>
@@ -524,7 +533,7 @@ export default function PDFWorkspace() {
           <section className="preview-panel">
             <div className="preview-panel-top"><div><span className="panel-kicker">LIVE PREVIEW</span><strong>{activePage ? `Page ${activePage.index} of ${document.page_count}` : "No page selected"}</strong></div><div className="preview-controls"><button type="button" onClick={() => setPreviewZoom((zoom) => Math.max(70, zoom - 10))} aria-label="Zoom out">−</button><span>{previewZoom}%</span><button type="button" onClick={() => setPreviewZoom((zoom) => Math.min(130, zoom + 10))} aria-label="Zoom in"><ZoomIn size={15} /></button></div></div>
             <div className="paper-stage">
-              {activePage ? <div className="paper-frame" style={{ width: `${previewZoom}%` }}><img src={activePage.preview_url} alt={`Full preview of page ${activePage.index}`} /></div> : <div className="empty-preview"><FileType2 size={34} /><p>Your page preview will appear here.</p></div>}
+              {activePage ? <div className="paper-frame" style={{ width: `${previewZoom}%` }}><img src={apiAssetUrl(activePage.preview_url)} alt={`Full preview of page ${activePage.index}`} /></div> : <div className="empty-preview"><FileType2 size={34} /><p>Your page preview will appear here.</p></div>}
             </div>
             <div className="preview-bottom"><span><span className="status-dot" /> Preview is up to date</span><span>{activePage ? `${Math.round(activePage.width)} × ${Math.round(activePage.height)} pt` : ""}</span></div>
           </section>
@@ -532,13 +541,13 @@ export default function PDFWorkspace() {
           <aside className="inspector-panel">
             <div className="inspector-heading"><span className="panel-kicker">PAGE DETAILS</span><h2>At a glance</h2></div>
             {activePage ? <div className="details-card">
-              <div className="detail-preview"><img src={activePage.thumbnail_url} alt="Selected page thumbnail" /></div>
+              <div className="detail-preview"><img src={apiAssetUrl(activePage.thumbnail_url)} alt="Selected page thumbnail" /></div>
               <div className="detail-main"><strong>Page {activePage.index}</strong><span>{activePage.label || "Untitled page"}</span></div>
               <div className="detail-list"><div><span>Original file</span><strong title={activePage.source_name}>{activePage.source_name}</strong></div><div><span>File type</span><strong>{activePage.source_type.toUpperCase()}</strong></div><div><span>Page size</span><strong>{Math.round(activePage.width)} × {Math.round(activePage.height)} pt</strong></div></div>
             </div> : <p className="muted-empty">Choose a page to see its details.</p>}
             <div className="inspector-actions"><span className="panel-kicker">QUICK ACTIONS</span><button type="button" onClick={openMoveModal} disabled={selectedIds.size === 0 || selectedIds.size === document.pages.length}><Move size={15} /> Move selection to…</button><button type="button" onClick={() => void moveSelected(-1)} disabled={selectedIds.size === 0}><ArrowUp size={15} /> Move selection earlier</button><button type="button" onClick={() => void moveSelected(1)} disabled={selectedIds.size === 0}><ArrowDown size={15} /> Move selection later</button><button type="button" onClick={() => { setAddMenuOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); }}><Plus size={15} /> Insert a new page</button></div>
             <div className="editor-tip"><span><Sparkles size={15} /></span><div><strong>A little page magic</strong><p>Select several page cards, then drag any one of them to move the whole group together.</p></div></div>
-            <div className="privacy-note"><LockKeyhole size={14} /><span>Files are automatically cleared after 8 hours.</span></div>
+            <div className="privacy-note"><LockKeyhole size={14} /><span>Files are deleted after download. Unfinished workspaces expire after 2 hours.</span></div>
           </aside>
         </section>
 
@@ -562,6 +571,8 @@ export default function PDFWorkspace() {
           <button type="button" className="header-start-button" onClick={() => fileInputRef.current?.click()}>Create a PDF <ArrowRight size={15} /></button>
         </div>
       </header>
+
+      {notice && <div className="landing-alert alert-success" role="status"><span>{notice}</span><button type="button" onClick={() => setNotice("")} aria-label="Dismiss message"><X size={15} /></button></div>}
 
       <section className="hero-section" id="top">
         <div className="hero-copy">
@@ -587,10 +598,10 @@ export default function PDFWorkspace() {
           <div className="upload-heading"><h2>Start with your files.</h2><p>Drop them here, or browse from your device.</p></div>
           <button type="button" className="upload-primary-button" onClick={() => fileInputRef.current?.click()}><Plus size={17} /> Choose files <ArrowRight size={15} /></button>
           <div className="upload-formats"><span>WE WORK WITH</span><i className="format-pill format-pdf">PDF</i><i className="format-pill format-doc">DOCX</i><i className="format-pill format-ppt">PPTX</i><i className="format-pill format-txt">TXT</i><i className="format-pill format-image">JPG · PNG · WEBP</i></div>
-          <div className="upload-limit">Up to 20 files · 30 MB per file · 100 MB total</div>
+          <div className="upload-limit">Up to 10 files · 15 MB per file · 40 MB total</div>
         </div>
         {error && <div className="landing-alert" role="alert"><span>{error}</span><button type="button" onClick={() => setError("")}><X size={15} /></button></div>}
-        <div className="upload-footnote"><LockKeyhole size={14} /> Your files stay private and are automatically deleted after 8 hours.</div>
+        <div className="upload-footnote"><LockKeyhole size={14} /> Your files stay private. They are deleted after download; unfinished workspaces expire after 2 hours.</div>
       </section>
 
       <section className="workflow-section" id="how-it-works">
@@ -600,7 +611,7 @@ export default function PDFWorkspace() {
 
       <section className="feature-strip" id="features"><div className="feature-strip-copy"><span className="section-kicker">MADE FOR THE WAY YOU WORK</span><h2>Small details.<br /><em>Big difference.</em></h2></div><div className="feature-item"><span><Move size={17} /></span><div><strong>Move pages in groups</strong><p>Select several pages and drag them together into a new place.</p></div></div><div className="feature-item"><span><Plus size={17} /></span><div><strong>Insert as you go</strong><p>Add one file, a whole batch, a blank page or your own text.</p></div></div><div className="feature-item"><span><ShieldCheck size={17} /></span><div><strong>Privacy by default</strong><p>No account required. Temporary workspaces clear themselves.</p></div></div></section>
 
-      <footer className="site-footer" id="privacy"><a href="#top" className="footer-brand"><span className="brand-mark"><span className="brand-fold" />P</span><strong>pagecraft</strong></a><span>Thoughtfully put together, page by page.</span><span className="footer-privacy"><LockKeyhole size={13} /> Files automatically expire after 8 hours</span><span className="footer-copyright">© {new Date().getFullYear()} Pagecraft</span></footer>
+      <footer className="site-footer" id="privacy"><a href="#top" className="footer-brand"><span className="brand-mark"><span className="brand-fold" />P</span><strong>pagecraft</strong></a><span>Thoughtfully put together, page by page.</span><span className="footer-privacy"><LockKeyhole size={13} /> Files are deleted after download; unfinished workspaces expire after 2 hours</span><span className="footer-copyright">© {new Date().getFullYear()} Pagecraft</span></footer>
       <input ref={fileInputRef} type="file" accept={ACCEPTED} multiple hidden onChange={(event) => onInputChange(event)} />
     </main>
   );
