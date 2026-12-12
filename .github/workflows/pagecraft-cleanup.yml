@@ -1,0 +1,28 @@
+name: Pagecraft temporary workspace cleanup
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Remove expired temporary workspaces
+        env:
+          PAGECRAFT_API_URL: ${{ secrets.PAGECRAFT_API_URL }}
+          PAGECRAFT_CLEANUP_TOKEN: ${{ secrets.PAGECRAFT_CLEANUP_TOKEN }}
+        run: |
+          if [ -z "$PAGECRAFT_API_URL" ] || [ -z "$PAGECRAFT_CLEANUP_TOKEN" ]; then
+            echo "Set PAGECRAFT_API_URL and PAGECRAFT_CLEANUP_TOKEN in GitHub repository Actions secrets."
+            exit 1
+          fi
+          curl --max-time 30 --fail-with-body --silent --show-error \
+            --request POST \
+            --header "X-Cleanup-Token: ${PAGECRAFT_CLEANUP_TOKEN}" \
+            "${PAGECRAFT_API_URL%/}/api/v1/maintenance/cleanup"
